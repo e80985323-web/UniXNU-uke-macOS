@@ -39,7 +39,7 @@ jobs:
 
   package:
     needs: prepare-firmware
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -135,6 +135,63 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch the macOS 27.3 OS member
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu ipsw fetch OS -D ../device | tee /tmp/os-member.txt
+
+      - name: Build the 80 GiB macOS Data seed
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          OS=$(tail -1 /tmp/os-member.txt)
+          case "$OS" in
+            *.aea)
+              PLAIN=$(PYTHONPATH=scripts python3 -c 'import pathlib,sys; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(pathlib.Path(sys.argv[1])))' "$OS" | tail -1)
+              rm -f "$OS"
+              OS="$PLAIN"
+              ;;
+          esac
+          test -f "$OS"
+          echo "OS image: $OS"
+          # Sync official UniXNU/UniXNU scripts/seed-data-grow.py (adds wait_for_container 30s retry on macos-26).
+          curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/45d3308c932cc32ee3b604900ed4e347a4ba59d1/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
+          mkdir -p build/macos-data-seed
+          sudo python3 scripts/make-macos-data-seed.py "$OS" build/macos-data-seed/data.dbr \
+            --gib "80" \
+            --volume-uuid "BB2462E2-040E-4F82-9C69-CACB7A872551"
+          ls -lh build/macos-data-seed/data.dbr
+          cd build/macos-data-seed
+          shasum -a 256 data.dbr > data.dbr.sha256
+          tar -czf seed.tar.gz data.dbr data.dbr.sha256
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-cbc -in seed.tar.gz -outform DER -out seed.cms "$GITHUB_WORKSPACE/device/.github/seed80.pem"
+
+      - name: Upload encrypted Data seed
+        if: inputs.os == 'macos-27.3-uke'
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-macos-data-seed-80g
+          path: UniXNU/build/macos-data-seed/seed.cms
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Bundle pinned trust caches
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          caches=()
+          for key in StaticTrustCache Cryptex1,SystemTrustCache Cryptex1,AppTrustCache; do
+            member=$(./unixnu ipsw fetch "$key" -D ../device | tail -1)
+            test -s "$member"
+            caches+=("$member")
+          done
+          python3 scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/trust.bundle" "${caches[@]}"
+          test -s "$RUNNER_TEMP/trust.bundle"
+
       - name: package
         working-directory: device
         env:
@@ -145,7 +202,13 @@ jobs:
           set -eu
           export UNIXNU_UNIQUE_CHIP_ID="${UNIXNU_UNIQUE_CHIP_ID#0x}"
           echo "::add-mask::$UNIXNU_UNIQUE_CHIP_ID"
-          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke > "$RUNNER_TEMP/build.log" 2>&1
+          extra=()
+          if [[ "$OS_PROFILE" == macos-27.3-uke ]]; then
+            seed_dir="$GITHUB_WORKSPACE/UniXNU/build/macos-data-seed"
+            (cd "$seed_dir" && shasum -a 256 -c data.dbr.sha256)
+            extra+=(--data-ramdisk "$seed_dir/data.dbr" --trust-cache "$RUNNER_TEMP/trust.bundle")
+          fi
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke "${extra[@]}" > "$RUNNER_TEMP/build.log" 2>&1
 
       - name: Encrypt diagnostic log and verified outputs
         if: always() && !cancelled()
