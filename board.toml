@@ -111,7 +111,7 @@ board_id = 4
 # first_lba and last_lba are the GPT entry "userdata" of LUN 0, read from the tablet.
 [userdata]
 first_lba = 0x2d3000
-last_lba = 0x38417fa             # this unit: 58,988,539 x 4096 B = 225.0 GiB (12 GB reference: 0x3b147fa)
+last_lba = 0x1d497fa  # 128 GB: stock first LBA + fastboot userdata size / 4096 - 1
 lba_bytes = 4096
 windows = [
   { name = "OS", component = "OS" },
@@ -207,7 +207,7 @@ tables_in_userdata = true
 tool = "scripts/build-boot-runtime.py"
 target = "macos27"
 build = "26C5035r"
-data_gib = 192
+data_gib = 80
 skip_setup = false
 # gpu_addon = false
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
@@ -897,7 +897,7 @@ kernel_args = [
   # 16 KiB record every 2 s. Absolute, because the transport sends SCSI READ/WRITE(10) LBAs while the
   # recovery-side dd counts from the partition start.
   #
-  # Where the two numbers come from. [userdata] above records the GPT entry (0x2d3000..0x38417fa) and
+  # Historical 256 GB example only. The original board recorded the GPT entry (0x2d3000..0x38417fa) and
   # that record is stale: the live partition is 58,988,539 4K blocks of 225 GiB starting at 2,961,408,
   # so its last LBA is 2,961,408 + 58,988,539 - 1 = 61,949,946 and the 32 MiB window starts at
   # 61,941,755 -- which is the LBA the previous port's driver logged ("opens LBA61941755") and the
