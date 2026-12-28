@@ -13,6 +13,12 @@ name: package
 on:
   workflow_dispatch:
     inputs:
+      host:
+        description: Mac build host
+        type: choice
+        required: true
+        options: [macos-26-intel, macos-15, macos-latest]
+        default: macos-26-intel
       os:
         description: "OS profile of the images"
         type: choice
@@ -27,8 +33,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}
-  cancel-in-progress: true
+  group: package-${{ github.ref }}-${{ inputs.host }}
+  cancel-in-progress: false
 
 jobs:
   prepare-firmware:
@@ -39,7 +45,7 @@ jobs:
 
   package:
     needs: prepare-firmware
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.host }}
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
