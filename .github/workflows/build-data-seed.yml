@@ -63,6 +63,7 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          ./unixnu fetch -D ../UniXNU-uke
           ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt
 
       - name: Build the 80 GiB macOS Data seed
