@@ -33,7 +33,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.host }}
+  group: package-binary-${{ github.ref }}-${{ inputs.host }}
   cancel-in-progress: false
 
 jobs:
@@ -51,6 +51,57 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
+      - name: Intel prebuilt LLVM and LLD
+        if: inputs.host == 'macos-26-intel'
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          cd "$RUNNER_TEMP"
+          curl -fLsS --retry 3 --max-time 90 https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64 -o micromamba
+          echo '0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  micromamba' | shasum -a 256 -c -
+          chmod +x micromamba
+          export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba"
+          ./micromamba create --no-rc -y -p "$RUNNER_TEMP/llvm" -c conda-forge --platform osx-64 llvm-tools=20.1.8 lld=20.1.8
+          export PATH="$RUNNER_TEMP/llvm/bin:$PATH"
+          echo "$RUNNER_TEMP/llvm/bin" >> "$GITHUB_PATH"
+          for tool in lld-link ld.lld; do
+            if ! command -v "$tool" >/dev/null; then
+              ln -s "$(command -v lld)" "$RUNNER_TEMP/llvm/bin/$tool"
+            fi
+          done
+          for t in llvm-nm llvm-objcopy llvm-lib llvm-rc llvm-ar lld-link ld.lld; do
+            command -v "$t"
+          done
+          llvm-nm --version
+          lld-link --version
+          printf 'int probe(void){return 1;}' | xcrun clang -target arm64-apple-macos14 -x c -c - -o probe.o
+          llvm-nm -g -U -j probe.o | grep -x _probe
+
+      - name: Intel auxiliary tools and IPSW
+        if: inputs.host == 'macos-26-intel'
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          test -x "$(brew --prefix openssl@3)/bin/openssl"
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install dtc mtools unifdef bison
+          curl -fLsS --retry 3 --max-time 90 https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz -o ipsw.tgz
+          echo '8aee35509bc6798878433923006f846156e83046a12965e37946c3c333e55ec1  ipsw.tgz' | shasum -a 256 -c -
+          mkdir -p ipsw-bin
+          member=$(tar -tzf ipsw.tgz | grep -E '(^|/)ipsw$' | head -1)
+          tar -xOzf ipsw.tgz "$member" > ipsw-bin/ipsw
+          chmod +x ipsw-bin/ipsw
+          export PATH="$RUNNER_TEMP/ipsw-bin:$(brew --prefix bison)/bin:$PATH"
+          echo "$RUNNER_TEMP/ipsw-bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          for t in clang xcodebuild make git python3 ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef bison pkg-config; do
+            command -v "$t"
+          done
+          ipsw version
+          df -h .
+
       - name: Check out the device repository
         uses: actions/checkout@v4
         with:
@@ -97,6 +148,7 @@ jobs:
           restore-keys: uke-xiaomi-firmware-device-
 
       - name: tools
+        if: inputs.host != 'macos-26-intel'
         run: |
           uname -m
           xcodebuild -version
