@@ -202,6 +202,48 @@ jobs:
           python3 scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/trust.bundle" "${caches[@]}"
           test -s "$RUNNER_TEMP/trust.bundle"
 
+      - name: Build standalone XNU checkpoint for archive symbol discovery
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig bootstrap_defconfig -D ../device
+          ./unixnu build kernel --skip-prelink -D ../device > "$RUNNER_TEMP/build.log" 2>&1
+          BS=$(./unixnu status --json -D ../device | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          test -s "$BS/kernel/kernel.macho"
+          test -s "$BS/kernel/kernel.json"
+          echo "UKE_BS_DIR=$BS" >> "$GITHUB_ENV"
+
+      - name: Stage and verify XNU checkpoint in the target tree
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../device
+          ./unixnu tree -D ../device
+          OUT=$(./unixnu status --json -D ../device | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          test "$OUT" != "$UKE_BS_DIR"
+          test "$(basename "$OUT")" = uke-macos
+          for dir in "$OUT/tree/build/xnu-prelink" "$OUT/tree/build/native-prelink"; do
+            mkdir -p "$dir"
+            for name in native-owner-mobile-graphics-candidate native-owner-ufs-cpu-desktop-v9-hid-init-candidate; do
+              cp "$UKE_BS_DIR/kernel/kernel.macho" "$dir/$name.macho"
+              cp "$UKE_BS_DIR/kernel/kernel.json" "$dir/$name.json"
+            done
+          done
+          checkpoint="$OUT/tree/build/xnu/checkpoints/native-4k-user-abi"
+          mkdir -p "$checkpoint"
+          cp "$UKE_BS_DIR/kernel/kernel.macho" "$checkpoint/kernel.macho"
+          PYTHONPATH="$OUT/tree/scripts" python3 - "$OUT/tree" <<'PY'
+          import sys
+          from xnu_symbols import kernel_names
+          names = kernel_names(sys.argv[1])
+          if not names:
+              sys.exit("Bootstrap XNU exported no symbols")
+          print(f"Verified {len(names)} XNU symbols")
+          PY
+          echo "UKE_PACKAGE_DIR=$OUT" >> "$GITHUB_ENV"
+
       - name: package
         working-directory: device
         env:
@@ -218,7 +260,7 @@ jobs:
             (cd "$seed_dir" && shasum -a 256 -c data.dbr.sha256)
             extra+=(--data-ramdisk "$seed_dir/data.dbr" --trust-cache "$RUNNER_TEMP/trust.bundle")
           fi
-          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke "${extra[@]}" > "$RUNNER_TEMP/build.log" 2>&1
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-uke "${extra[@]}" >> "$RUNNER_TEMP/build.log" 2>&1
 
       - name: Encrypt diagnostic log and verified outputs
         if: always() && !cancelled()
@@ -229,7 +271,11 @@ jobs:
           cp "$RUNNER_TEMP/build.log" private-out/
           if [[ "${{ job.status }}" == success ]]; then
             for item in boot/boot.img payload/payload.img kernel/kernel.macho package.manifest.json; do
-              cp UniXNU/out/uke/*/*/"$item" private-out/
+              if [[ -n "${UKE_PACKAGE_DIR:-}" ]]; then
+                cp "$UKE_PACKAGE_DIR/$item" private-out/
+              else
+                cp UniXNU/out/uke/*/*/"$item" private-out/
+              fi
             done
             for file in private-out/*.img; do
               test -s "$file" && test "$(stat -f %z "$file")" -le 100663296 || exit 1
