@@ -215,6 +215,19 @@ jobs:
             exit 1
           fi
 
+      - name: Fetch locked Wi-Fi sources and verify ath11k preparation
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 drivers/Ath12kWifi/tools/prepare-ath11k.py
+
+      - name: Fetch and verify locked QcomIris sources
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: device
+        run: python3 drivers/QcomIris/tools/fetch-sources.py
+
       - name: Resolve sources for fresh and cached builds
         if: inputs.os == 'macos-27.3-uke'
         working-directory: UniXNU
