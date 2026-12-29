@@ -58,7 +58,7 @@ jobs:
           set -euo pipefail
           test "$(uname -m)" = x86_64
           cd "$RUNNER_TEMP"
-          curl -fLsS --retry 3 --max-time 90 https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64 -o micromamba
+          curl -fLsS --retry 3 --retry-all-errors --max-time 90 https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-1/micromamba-osx-64 -o micromamba
           echo '0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324  micromamba' | shasum -a 256 -c -
           chmod +x micromamba
           export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba"
@@ -87,7 +87,7 @@ jobs:
           test -x "$(brew --prefix openssl@3)/bin/openssl"
           export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
           brew install dtc mtools unifdef bison
-          curl -fLsS --retry 3 --max-time 90 https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz -o ipsw.tgz
+          curl -fLsS --retry 3 --retry-all-errors --max-time 90 https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz -o ipsw.tgz
           echo '8aee35509bc6798878433923006f846156e83046a12965e37946c3c333e55ec1  ipsw.tgz' | shasum -a 256 -c -
           mkdir -p ipsw-bin
           member=$(tar -tzf ipsw.tgz | grep -E '(^|/)ipsw$' | head -1)
@@ -233,6 +233,23 @@ jobs:
         working-directory: UniXNU
         run: ./unixnu fetch -D ../device
 
+      - name: Build AArch64 UEFI modules before kernel work
+        if: inputs.os == 'macos-27.3-uke' && inputs.host == 'macos-26-intel'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          # Leave XNU on Apple clang. EDK II needs a matching COFF toolchain.
+          export MAMBA_ROOT_PREFIX="$RUNNER_TEMP/mamba"
+          export CLANG_BIN="$RUNNER_TEMP/uefi-llvm/bin/"
+          "$RUNNER_TEMP/micromamba" create --no-rc -y -p "$RUNNER_TEMP/uefi-llvm" -c conda-forge --platform osx-64 'clang=20.1.8=default_*' llvm-tools=20.1.8 lld=20.1.8
+          if [[ ! -e "${CLANG_BIN}lld-link" ]]; then ln -s lld "${CLANG_BIN}lld-link"; fi
+          for t in clang llvm-lib llvm-rc lld-link; do test -x "$CLANG_BIN$t"; done
+          echo "CLANG_BIN=$CLANG_BIN" >> "$GITHUB_ENV"
+          printf 'int entry(void){return 0;}' | "${CLANG_BIN}clang" --target=aarch64-pc-windows-msvc -ffreestanding -c -x c - -o "$RUNNER_TEMP/efi.obj"
+          "${CLANG_BIN}lld-link" /machine:arm64 /subsystem:efi_application /entry:entry /nodefaultlib "/out:$RUNNER_TEMP/test.efi" "$RUNNER_TEMP/efi.obj"
+          ./unixnu defconfig uke-macos_defconfig -D ../device
+          ./unixnu build package -D ../device > "$RUNNER_TEMP/build.log" 2>&1
+
       - name: Identify reusable stages
         id: identity
         if: inputs.os == 'macos-27.3-uke'
@@ -248,7 +265,14 @@ jobs:
           seed="uke80-26C5035r-v1-$core-${{ hashFiles('device/board.toml') }}"
           sdk=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
           echo "seed=$seed" >> "$GITHUB_OUTPUT"
-          echo "base=$seed-$soc-$sdk-${{ runner.arch }}-${{ hashFiles('device/configs/**','device/feeds.toml','device/patches/**','device/scripts/**','device/package/**','device/unixnu.lock','device/.github/workflows/package.yml') }}" >> "$GITHUB_OUTPUT"
+          # Packaging-only changes do not affect the bootstrap kernel.
+          inputs=$(git -C device ls-tree HEAD configs feeds.toml patches scripts package unixnu.lock | shasum -a 256 | cut -d' ' -f1)
+          suffix="bootstrap-v1-$inputs"
+          # Migrate 743eb9a only for identical inputs. Remove on bootstrap recipe changes.
+          if [[ "$inputs" == 183b0df811fe5ff95e15a669f40b1659687e61ff330c283448b637c08035512f ]]; then
+            suffix=cd6ff492c48e5153945b038f2027f9a926d91bf36808ae34e31540c5137db330
+          fi
+          echo "base=$seed-$soc-$sdk-${{ runner.arch }}-$suffix" >> "$GITHUB_OUTPUT"
 
       - name: Restore encrypted seed
         id: seed
@@ -455,6 +479,9 @@ jobs:
           test -f "$RUNNER_TEMP/build.log" || exit 0
           mkdir -p private-out
           cp "$RUNNER_TEMP/build.log" private-out/
+          for log in UniXNU/out/uke/*/*/logs/{package,firmware}.log; do
+            if [[ -s "$log" ]]; then cp "$log" private-out/; fi
+          done
           if [[ "${{ job.status }}" == success ]]; then
             for item in boot/boot.img payload/payload.img kernel/kernel.macho package.manifest.json; do
               if [[ -n "${UKE_PACKAGE_DIR:-}" ]]; then
