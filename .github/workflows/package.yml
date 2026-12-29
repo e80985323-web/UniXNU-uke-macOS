@@ -215,16 +215,55 @@ jobs:
             exit 1
           fi
 
-      - name: Fetch the macOS 27.3 OS member
+      - name: Resolve sources for fresh and cached builds
         if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: ./unixnu fetch -D ../device
+
+      - name: Identify reusable stages
+        id: identity
+        if: inputs.os == 'macos-27.3-uke'
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/cache-env"
+          "$RUNNER_TEMP/cache-env/bin/python" -m pip install --only-binary=:all: cryptography==46.0.3
+          core=$(git -C UniXNU rev-parse HEAD)
+          soc=$(git -C UniXNU-sm7675-common rev-parse HEAD)
+          # Bump seed schema when the generator, volume UUID or size changes.
+          seed="uke80-26C5035r-v1-$core-${{ hashFiles('device/board.toml') }}"
+          sdk=$(xcodebuild -version | shasum -a 256 | cut -d' ' -f1)
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "base=$seed-$soc-$sdk-${{ runner.arch }}-${{ hashFiles('device/configs/**','device/feeds.toml','device/patches/**','device/scripts/**','device/package/**','device/unixnu.lock','device/.github/workflows/package.yml') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore encrypted seed
+        id: seed
+        if: inputs.os == 'macos-27.3-uke' && steps.identity.outcome == 'success'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: sealed-seed
+          key: ${{ steps.identity.outputs.seed }}
+
+      - name: Authenticate seed
+        id: open_seed
+        if: inputs.os == 'macos-27.3-uke' && steps.seed.outputs.cache-hit == 'true'
+        continue-on-error: true
+        env:
+          UKE_CACHE_KEY: ${{ secrets.UKE_STAGE_CACHE_V1 }}
+        run: |
+          "$RUNNER_TEMP/cache-env/bin/python" device/.github/cache-stage.py restore "${{ steps.identity.outputs.seed }}" sealed-seed UniXNU/build/macos-data-seed/data.dbr UniXNU/build/macos-data-seed/data.dbr.sha256
+
+      - name: Fetch the macOS 27.3 OS member
+        if: inputs.os == 'macos-27.3-uke' && steps.open_seed.outcome != 'success'
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          ./unixnu fetch -D ../device
           ./unixnu ipsw fetch OS -D ../device | tee /tmp/os-member.txt
 
       - name: Build the 80 GiB macOS Data seed
-        if: inputs.os == 'macos-27.3-uke'
+        if: inputs.os == 'macos-27.3-uke' && steps.open_seed.outcome != 'success'
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -244,9 +283,33 @@ jobs:
           sudo python3 scripts/make-macos-data-seed.py "$OS" build/macos-data-seed/data.dbr \
             --gib "80" \
             --volume-uuid "BB2462E2-040E-4F82-9C69-CACB7A872551"
+          (cd build/macos-data-seed && shasum -a 256 data.dbr > data.dbr.sha256)
+
+      - name: Encrypt seed
+        id: seal_seed
+        if: inputs.os == 'macos-27.3-uke' && steps.identity.outcome == 'success' && steps.seed.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          UKE_CACHE_KEY: ${{ secrets.UKE_STAGE_CACHE_V1 }}
+        run: |
+          "$RUNNER_TEMP/cache-env/bin/python" device/.github/cache-stage.py save "${{ steps.identity.outputs.seed }}" sealed-seed UniXNU/build/macos-data-seed/data.dbr UniXNU/build/macos-data-seed/data.dbr.sha256
+
+      - name: Save encrypted seed before later stages
+        if: steps.seal_seed.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: sealed-seed
+          key: ${{ steps.identity.outputs.seed }}
+
+      - name: Verify and wrap Data seed for this run
+        if: inputs.os == 'macos-27.3-uke'
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
           ls -lh build/macos-data-seed/data.dbr
           cd build/macos-data-seed
-          shasum -a 256 data.dbr > data.dbr.sha256
+          shasum -a 256 -c data.dbr.sha256
           tar -czf seed.tar.gz data.dbr data.dbr.sha256
           "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-cbc -in seed.tar.gz -outform DER -out seed.cms "$GITHUB_WORKSPACE/device/.github/seed80.pem"
 
@@ -273,8 +336,27 @@ jobs:
           python3 scripts/bundle-ipsw-trust.py "$RUNNER_TEMP/trust.bundle" "${caches[@]}"
           test -s "$RUNNER_TEMP/trust.bundle"
 
+      - name: Restore encrypted base
+        id: base
+        if: inputs.os == 'macos-27.3-uke' && steps.identity.outcome == 'success'
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: sealed-base
+          key: ${{ steps.identity.outputs.base }}
+
+      - name: Authenticate base
+        id: open_base
+        if: inputs.os == 'macos-27.3-uke' && steps.base.outputs.cache-hit == 'true'
+        continue-on-error: true
+        env:
+          UKE_CACHE_KEY: ${{ secrets.UKE_STAGE_CACHE_V1 }}
+        run: |
+          "$RUNNER_TEMP/cache-env/bin/python" device/.github/cache-stage.py restore "${{ steps.identity.outputs.base }}" sealed-base restored-base/kernel/kernel.macho restored-base/kernel/kernel.json
+          echo "UKE_BS_DIR=$GITHUB_WORKSPACE/restored-base" >> "$GITHUB_ENV"
+
       - name: Build standalone XNU checkpoint for archive symbol discovery
-        if: inputs.os == 'macos-27.3-uke'
+        if: inputs.os == 'macos-27.3-uke' && steps.open_base.outcome != 'success'
         working-directory: UniXNU
         run: |
           set -euo pipefail
@@ -284,6 +366,23 @@ jobs:
           test -s "$BS/kernel/kernel.macho"
           test -s "$BS/kernel/kernel.json"
           echo "UKE_BS_DIR=$BS" >> "$GITHUB_ENV"
+
+      - name: Encrypt base
+        id: seal_base
+        if: inputs.os == 'macos-27.3-uke' && steps.identity.outcome == 'success' && steps.base.outputs.cache-hit != 'true'
+        continue-on-error: true
+        env:
+          UKE_CACHE_KEY: ${{ secrets.UKE_STAGE_CACHE_V1 }}
+        run: |
+          "$RUNNER_TEMP/cache-env/bin/python" device/.github/cache-stage.py save "${{ steps.identity.outputs.base }}" sealed-base $UKE_BS_DIR/kernel/kernel.macho $UKE_BS_DIR/kernel/kernel.json
+
+      - name: Save encrypted base before later stages
+        if: steps.seal_base.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: sealed-base
+          key: ${{ steps.identity.outputs.base }}
 
       - name: Stage and verify XNU checkpoint in the target tree
         if: inputs.os == 'macos-27.3-uke'
