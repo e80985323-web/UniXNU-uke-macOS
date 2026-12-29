@@ -186,6 +186,25 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      - name: Include uke GMU headers in the NativeAdreno compiler recipe
+        if: inputs.os == 'macos-27.3-uke'
+        run: |
+          set -euo pipefail
+          test -s device/package/ShengGmu.h
+          python3 - <<'PY'
+          from pathlib import Path
+          driver = Path('UniXNU/scripts/build-arm-driver.py')
+          source = driver.read_text(encoding='utf8')
+          old = "'-I', str(ROOT / 'kits/sheng')"
+          new = "'-I', str(ROOT / 'kits/uke')"
+          if source.count(old) != 1:
+              raise SystemExit('Unexpected NativeAdreno include list')
+          if new not in source:
+              source = source.replace(old, new + ', ' + old)
+          compile(source, str(driver), 'exec')
+          driver.write_text(source, encoding='utf8')
+          PY
+
       - name: platform seed
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -276,6 +295,9 @@ jobs:
           OUT=$(./unixnu status --json -D ../device | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
           test "$OUT" != "$UKE_BS_DIR"
           test "$(basename "$OUT")" = uke-macos
+          test -s "$OUT/tree/kits/uke/ShengGmu.h"
+          grep -Fq "ROOT / 'kits/uke'" "$OUT/tree/scripts/build-arm-driver.py"
+          printf '#include "ShengGmu.h"\n' | xcrun clang -x c++ -E -I "$OUT/tree/kits/uke" -I "$OUT/tree/kits/AdrenoFirmware" - >/dev/null
           for dir in "$OUT/tree/build/xnu-prelink" "$OUT/tree/build/native-prelink"; do
             mkdir -p "$dir"
             for name in native-owner-mobile-graphics-candidate native-owner-ufs-cpu-desktop-v9-hid-init-candidate; do
