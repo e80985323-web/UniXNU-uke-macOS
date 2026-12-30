@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   shim:
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - name: Build and ad-hoc sign 16 KiB arm64e apfs_boot_util shim
