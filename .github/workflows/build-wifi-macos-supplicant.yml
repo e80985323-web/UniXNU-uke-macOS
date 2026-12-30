@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   supplicant:
-    runs-on: macos-26-intel
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - name: Check out the device repository
