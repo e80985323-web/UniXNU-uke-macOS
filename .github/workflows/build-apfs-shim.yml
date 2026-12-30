@@ -1,0 +1,49 @@
+name: build-apfs-shim
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shim:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Build and ad-hoc sign 16 KiB arm64e apfs_boot_util shim
+        run: |
+          set -euo pipefail
+          mkdir -p out-shim
+          cat <<'EOF' > apfs_boot_util.c
+          // SPDX-License-Identifier: MIT
+          // Owner replacement of apfs.fs/Contents/Resources/apfs_boot_util for a macOS root on a read-only container.
+          #include <stdio.h>
+
+          int
+          main(int argc, char **argv)
+          {
+              fprintf(stderr, "apfs_boot_util (owner): phase %s: Data is mounted by the kernel; the read-only root container "
+                  "has no other role volumes\n", argc > 1 ? argv[1] : "?");
+              return 0;
+          }
+          EOF
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          echo "Using macOS SDK: $SDK"
+          xcrun --sdk macosx clang -target arm64e-apple-macos15.0 -isysroot "$SDK" -O2 -Wall -Wextra -Werror apfs_boot_util.c -o out-shim/apfs_boot_util
+          chmod 0755 out-shim/apfs_boot_util
+          codesign --force --sign - --pagesize 16384 --digest-algorithm sha256 --identifier org.unixnu.apfs_boot_util out-shim/apfs_boot_util
+          codesign --verify --strict out-shim/apfs_boot_util
+          codesign --display --verbose=4 out-shim/apfs_boot_util 2>&1 | tee out-shim/codesign.txt
+          file out-shim/apfs_boot_util
+          CDHASH=$(grep -E '^CDHash=' out-shim/codesign.txt | cut -d= -f2)
+          echo "CDHASH=$CDHASH"
+          test "${#CDHASH}" -eq 40
+          echo "$CDHASH" > out-shim/apfs_boot_util.cdhash
+          shasum -a 256 out-shim/apfs_boot_util > out-shim/apfs_boot_util.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apfs-boot-util-shim
+          path: out-shim/
+          retention-days: 3
+          if-no-files-found: error
