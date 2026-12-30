@@ -1,0 +1,130 @@
+name: build-wifi-macos-supplicant
+
+# Builds and signs the native wpa_supplicant userspace service for uke macOS 27.3
+# (16 KiB pages, arm64e). The kernel's Ath12kWifi module exposes org.unixnu.wifi.control;
+# wifid drives scans/joins only through this supplicant. The signed Mach-O + CDHash are
+# packed into the payload addon and owner trust cache by the device packager.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supplicant:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Materialise the locked supplicant sources
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, subprocess, tarfile, urllib.request
+
+          component = pathlib.Path('device/drivers/Ath12kWifi')
+          lock = json.loads((component / 'tools/source-lock.json').read_text())
+          for name in ('linux', 'freebsd'):
+              source = lock[name]
+              directory = component / 'deps' / name
+              if not directory.exists():
+                  subprocess.run(['git', 'clone', '--depth', '1', '--branch', source['ref'],
+                                  '--no-checkout', source['url'], str(directory)], check=True)
+              subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'init', '--no-cone'], check=True)
+              subprocess.run(['git', '-C', str(directory), 'checkout', '--detach', source['commit']], check=True)
+              subprocess.run(['git', '-C', str(directory), 'sparse-checkout', 'set', '--no-cone', '--stdin'],
+                             input='\n'.join(source['paths']) + '\n', text=True, check=True)
+              head = subprocess.check_output(['git', '-C', str(directory), 'rev-parse', 'HEAD'], text=True).strip()
+              if head != source['commit']:
+                  raise SystemExit(f'{name}: expected {source["commit"]}, found {head}')
+
+          supplicant = lock['supplicant']
+          archive = component / 'deps' / supplicant['archive']
+          if not archive.exists():
+              partial = archive.with_suffix('.part')
+              with urllib.request.urlopen(supplicant['url'], timeout=60) as response, partial.open('wb') as output:
+                  while True:
+                      chunk = response.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      output.write(chunk)
+              if hashlib.sha256(partial.read_bytes()).hexdigest() != supplicant['sha256']:
+                  raise SystemExit('supplicant archive differs from the lock')
+              partial.rename(archive)
+          extracted = component / 'deps' / supplicant['directory']
+          if not extracted.exists():
+              with tarfile.open(archive) as package:
+                  for member in package.getmembers():
+                      path = (component / 'deps' / member.name).resolve()
+                      if (not (member.isfile() or member.isdir()) or
+                              extracted.resolve() not in (path, *path.parents)):
+                          raise SystemExit('unexpected archive member: ' + member.name)
+                  package.extractall(component / 'deps')
+          PY
+          python3 device/drivers/Ath12kWifi/tools/fetch-sources.py --check
+
+      - name: Report the runner toolchain
+        run: |
+          xcodebuild -version
+          xcode-select -p
+          xcrun --sdk macosx --show-sdk-path
+          xcrun --sdk macosx --show-sdk-version
+          clang --version | head -1
+
+      - name: Build the supplicant for the macOS target
+        working-directory: device
+        run: |
+          set -euo pipefail
+          # The runner SDK may predate the macos27.0 triple build-supplicant.py passes; an older
+          # deployment target links the same Mach-O, and the kernel does not check the version.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('drivers/Ath12kWifi/tools/build-supplicant.py')
+          s = p.read_text()
+          old = 'arm64e-apple-macos27.0'
+          if old in s:
+              p.write_text(s.replace(old, 'arm64e-apple-macos15.0'))
+              print('patched deployment target to macos15.0')
+          PY
+          python3 drivers/Ath12kWifi/tools/build-supplicant.py --target macos --jobs 4
+
+      - name: Sign (16 KiB pages) and record the service
+        run: |
+          set -euo pipefail
+          mkdir -p out-supplicant
+          cp device/drivers/Ath12kWifi/out/wpa-macos/bin/wpa_supplicant out-supplicant/unixnu-wpa_supplicant
+          chmod 0755 out-supplicant/unixnu-wpa_supplicant
+          cat > entitlements.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>com.apple.private.security.no-container</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --sign - --pagesize 16384 --digest-algorithm sha256 \
+            --identifier org.unixnu.wifi.supplicant --entitlements entitlements.plist \
+            out-supplicant/unixnu-wpa_supplicant
+          codesign --verify --strict out-supplicant/unixnu-wpa_supplicant
+          codesign --display --verbose=4 out-supplicant/unixnu-wpa_supplicant 2> out-supplicant/codesign.txt || true
+          cat out-supplicant/codesign.txt
+          CDHASH=$(grep -E '^CDHash=' out-supplicant/codesign.txt | cut -d= -f2)
+          test "${#CDHASH}" -eq 40
+          echo "$CDHASH" > out-supplicant/unixnu-wpa_supplicant.cdhash
+          shasum -a 256 out-supplicant/unixnu-wpa_supplicant > out-supplicant/unixnu-wpa_supplicant.sha256
+          file out-supplicant/unixnu-wpa_supplicant
+          echo "CDHASH=$CDHASH"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uke-wifi-macos-supplicant
+          path: out-supplicant/
+          retention-days: 7
+          if-no-files-found: error
