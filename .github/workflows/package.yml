@@ -147,6 +147,29 @@ jobs:
           key: uke-xiaomi-firmware-device-v1
           restore-keys: uke-xiaomi-firmware-device-
 
+      - name: Restore cached uke UEFI binaries (RawFiles and DXE)
+        id: uefi_bins_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: uefi-uke/Binaries/uke
+          key: uke-uefi-binaries-v1-cn
+
+      - name: Extract uke UEFI binaries from Xiaomi CDN uefi partition
+        if: steps.uefi_bins_cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 device/.github/extract-uefi-binaries.py --rom cn --out uefi-uke/Binaries/uke \
+            || python3 device/.github/extract-uefi-binaries.py --rom global --out uefi-uke/Binaries/uke
+          test -s uefi-uke/Binaries/uke/RawFiles/SecParti.cfg
+
+      - name: Save uke UEFI binaries cache
+        if: steps.uefi_bins_cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: uefi-uke/Binaries/uke
+          key: uke-uefi-binaries-v1-cn
+
       - name: tools
         if: inputs.host != 'macos-26-intel'
         run: |
