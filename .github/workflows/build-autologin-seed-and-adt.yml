@@ -133,6 +133,7 @@ jobs:
         working-directory: UniXNU
         run: |
           set -euo pipefail
+          ./unixnu fetch -D ../device
           ./unixnu ipsw fetch OS -D ../device | tee /tmp/os-member.txt
           OS=$(tail -1 /tmp/os-member.txt)
           case "$OS" in
