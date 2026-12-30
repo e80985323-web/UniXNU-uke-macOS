@@ -1,0 +1,184 @@
+name: build-autologin-seed-and-adt
+
+# 1. Build the private 80 GiB macOS 27.3 APFS Data seed with --skip-setup --user --auto-login
+#    (uses encrypted secret UKE_SEED_LOGIN="user:pass", never printed, output encrypted with seed80.pem).
+# 2. Generate the verified 3-cluster (E/M/P) kernel.macho.adt on Ubuntu (dtc + UniXNU devicetree.py)
+#    and encrypt it with seed80.pem.
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: Mac build host for Data seed
+        type: choice
+        options: [macos-26-intel, macos-15, macos-latest]
+        default: macos-26-intel
+      data_gib:
+        description: Logical APFS container size in GiB
+        required: false
+        default: '80'
+      volume_uuid:
+        description: CONFIG_XNU_OWNER_DATA_VOLUME_UUID
+        required: false
+        default: 'BB2462E2-040E-4F82-9C69-CACB7A872551'
+
+permissions:
+  contents: read
+
+jobs:
+  adt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: daafee36c6f16d3d0734cf403170e074755ea6cb
+          path: UniXNU
+      - uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/UniXNU-sm7675-common
+          ref: e5c8d35c32381613e72d37b5dfdc3d65c923b39e
+          path: UniXNU-sm7675-common
+      - name: Install dtc and openssl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq device-tree-compiler openssl
+      - name: Generate and encrypt 3-cluster kernel.macho.adt
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          seed="${UNIXNU_UNIQUE_CHIP_ID#0x}"
+          echo "::add-mask::$seed"
+          python3 - "$seed" <<'PY'
+          import sys
+          from pathlib import Path
+          dt = Path('UniXNU/scripts/unixnu/devicetree.py')
+          src = dt.read_text(encoding='utf-8')
+          old_check = "if kind not in (['E'], ['P']):"
+          new_check = "if kind not in (['E'], ['M'], ['P']):"
+          old_err = "raise Error(f'{entry.name}: unixnu,cluster-type must be \"E\" or \"P\"')"
+          new_err = "raise Error(f'{entry.name}: unixnu,cluster-type must be \"E\", \"M\" or \"P\"')"
+          assert src.count(old_check) == 1 and src.count(old_err) == 1
+          dt.write_text(src.replace(old_check, new_check, 1).replace(old_err, new_err, 1), encoding='utf-8')
+          PY
+          cd UniXNU
+          ./unixnu defconfig uke-macos_defconfig -D ../device
+          PYTHONPATH=scripts python3 - ../device "$seed" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          from unixnu import cli, config, devicetree
+          args = cli.parser().parse_args(['build', 'payload', '-D', sys.argv[1]])
+          ctx = config.Context(args)
+          ctx.logs.mkdir(parents=True, exist_ok=True)
+          dtb = devicetree.compile_hardware(ctx)
+          # data=True, trust=True, addon=True, root_policies=True (all 4 memory-map placeholders!)
+          adt = devicetree.generate(
+              dtb, ctx.board, unique_chip_id=sys.argv[2],
+              data=True, trust=True, addon=True, root_policies=True,
+          )
+          out = Path('../adt-out')
+          out.mkdir(exist_ok=True)
+          (out / 'kernel.macho.adt').write_bytes(adt)
+          (out / 'kernel.macho.adt.sha256').write_text(f'{hashlib.sha256(adt).hexdigest()}  kernel.macho.adt\n')
+          print(f'Generated kernel.macho.adt: {len(adt)} bytes')
+          PY
+          cd ..
+          tar -czf adt.tgz -C adt-out .
+          openssl cms -encrypt -binary -aes-256-cbc -in adt.tgz -outform DER -out adt.cms device/.github/seed80.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uke-adt-cms
+          path: adt.cms
+          retention-days: 3
+          if-no-files-found: error
+
+  data-seed:
+    runs-on: ${{ inputs.host || 'macos-26-intel' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: daafee36c6f16d3d0734cf403170e074755ea6cb
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/UniXNU-sm7675-common
+          ref: e5c8d35c32381613e72d37b5dfdc3d65c923b39e
+          path: UniXNU-sm7675-common
+      - name: Install tools (Intel or ARM macOS)
+        run: |
+          set -euo pipefail
+          test -x "$(brew --prefix openssl@3)/bin/openssl"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            cd "$RUNNER_TEMP"
+            curl -fLsS --retry 3 --retry-all-errors --max-time 90 https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_x86_64.tar.gz -o ipsw.tgz
+            echo '8aee35509bc6798878433923006f846156e83046a12965e37946c3c333e55ec1  ipsw.tgz' | shasum -a 256 -c -
+            mkdir -p ipsw-bin
+            member=$(tar -tzf ipsw.tgz | grep -E '(^|/)ipsw$' | head -1)
+            tar -xOzf ipsw.tgz "$member" > ipsw-bin/ipsw
+            chmod +x ipsw-bin/ipsw
+            echo "$RUNNER_TEMP/ipsw-bin" >> "$GITHUB_PATH"
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install blacktop/tap/ipsw
+          fi
+      - name: Fetch and decrypt macOS 27.3 OS member
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu ipsw fetch OS -D ../device | tee /tmp/os-member.txt
+          OS=$(tail -1 /tmp/os-member.txt)
+          case "$OS" in
+            *.aea)
+              PLAIN=$(PYTHONPATH=scripts python3 -c 'import pathlib,sys; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(pathlib.Path(sys.argv[1])))' "$OS" | tail -1)
+              rm -f "$OS"
+              OS="$PLAIN"
+              ;;
+          esac
+          test -f "$OS"
+          echo "OS_IMAGE=$OS" >> "$GITHUB_ENV"
+      - name: Build encrypted 80 GiB auto-login Data seed
+        working-directory: UniXNU
+        env:
+          UKE_SEED_LOGIN: ${{ secrets.UKE_SEED_LOGIN }}
+          DATA_GIB: ${{ inputs.data_gib || '80' }}
+          VOL_UUID: ${{ inputs.volume_uuid || 'BB2462E2-040E-4F82-9C69-CACB7A872551' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$UKE_SEED_LOGIN" ]; then
+            echo "Missing UKE_SEED_LOGIN secret (expected user:password)" >&2
+            exit 1
+          fi
+          case "$UKE_SEED_LOGIN" in
+            *:*) ;;
+            *) echo "UKE_SEED_LOGIN must be user:password" >&2; exit 1 ;;
+          esac
+          echo "::add-mask::$UKE_SEED_LOGIN"
+          echo "::add-mask::${UKE_SEED_LOGIN#*:}"
+          curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/45d3308c932cc32ee3b604900ed4e347a4ba59d1/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
+          mkdir -p build/macos-data-seed
+          sudo python3 scripts/make-macos-data-seed.py "$OS_IMAGE" build/macos-data-seed/data.dbr \
+            --gib "$DATA_GIB" \
+            --volume-uuid "$VOL_UUID" \
+            --skip-setup \
+            --user "$UKE_SEED_LOGIN" \
+            --auto-login
+          cd build/macos-data-seed
+          shasum -a 256 data.dbr > data.dbr.sha256
+          ls -lh data.dbr
+          tar -czf seed.tar.gz data.dbr data.dbr.sha256
+          "$(brew --prefix openssl@3)/bin/openssl" cms -encrypt -binary -aes-256-cbc -in seed.tar.gz -outform DER -out seed.cms "$GITHUB_WORKSPACE/device/.github/seed80.pem"
+          rm -f seed.tar.gz data.dbr
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uke-macos-data-seed-80g-autologin
+          path: UniXNU/build/macos-data-seed/seed.cms
+          retention-days: 3
+          if-no-files-found: error
