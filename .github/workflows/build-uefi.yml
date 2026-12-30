@@ -62,9 +62,20 @@ jobs:
           ref: ${{ inputs.darwinboot_ref || 'r16-uke' }}
           path: DarwinBoot
 
-      - name: Stage DarwinBootPkg into UniXNU/package
+      - name: Patch DarwinBoot BLOCK_SIZE to 32 MiB (16 KiB L2 congruence) and stage into UniXNU
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c')
+          src = p.read_text(encoding='utf-8')
+          old = '#define BLOCK_SIZE         SIZE_2MB'
+          new = '#define BLOCK_SIZE         SIZE_32MB'
+          assert src.count(old) == 1, f'Expected 1 occurrence of {old!r}, found {src.count(old)}'
+          p.write_text(src.replace(old, new, 1), encoding='utf-8')
+          print('Patched DarwinBoot.c: BLOCK_SIZE = SIZE_32MB')
+          PY
+          grep -n 'define BLOCK_SIZE' DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c
           rm -rf UniXNU/package/DarwinBootPkg
           cp -R DarwinBoot/DarwinBootPkg UniXNU/package/DarwinBootPkg
           rm -rf UniXNU/drivers/DarwinBoot
@@ -72,7 +83,7 @@ jobs:
           test -s UniXNU/package/DarwinBootPkg/Driver/DarwinBoot.inf
           test -s UniXNU/package/DarwinBootPkg/Driver/MemoryWindow.h
           test -s UniXNU/package/DarwinBootPkg/Driver/LoaderInputs.h
-          echo "Staged DarwinBoot $(git -C DarwinBoot rev-parse --short HEAD)"
+          echo "Staged DarwinBoot $(git -C DarwinBoot rev-parse --short HEAD) with 32 MiB BLOCK_SIZE"
 
       - name: Check out uefi-uke with submodules
         uses: actions/checkout@v4
